@@ -427,11 +427,15 @@ mod tests {
     fn the_bundled_manifest_is_valid_and_pins_one_comfyui() {
         let m = bundled();
         assert_eq!(m.comfy.version, "0.46.0");
-        assert_eq!(m.comfy.assets.keys().map(String::as_str).collect::<Vec<_>>(), ["amd", "intel", "nvidia", "nvidia_cu126"]);
-        assert!(m.comfy.assets.values().all(|a| a.url.contains("/v0.46.0/")));
+        assert_eq!(m.comfy.assets.keys().map(String::as_str).collect::<Vec<_>>(), ["amd", "intel", MACOS_VARIANT, "nvidia", "nvidia_cu126"]);
+        let windows = || m.comfy.assets.values().filter(|a| !a.is_macos());
+        assert!(windows().all(|a| a.url.contains("/v0.46.0/")));
         assert!(m.asset("nvidia").is_ok() && m.asset("voodoo").is_err());
         // Measured from each archive's header (`--example archive_contents`).
-        assert!(m.comfy.assets.values().all(|a| a.unpacked_bytes > a.size && (100..=200).contains(&a.longest_path)));
+        assert!(windows().all(|a| a.unpacked_bytes > a.size && (100..=200).contains(&a.longest_path)));
+        // The Mac's engine is ComfyUI's source for the same version, measured once put together.
+        let mac = m.asset(MACOS_VARIANT).unwrap();
+        assert!(mac.source.as_ref().is_some_and(|s| s.url.ends_with("/v0.46.0.tar.gz")) && mac.unpacked_bytes > mac.size);
         // Every file is used by a model, by prompt enhancement on this computer, by background
         // removal or by upscaling: nothing is listed that nobody would download.
         let enhancers: Vec<String> = photocraft_aigen::enhance::local::MODELS.iter().map(|x| x.manifest_key()).collect();

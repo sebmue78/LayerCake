@@ -261,10 +261,11 @@ impl Layout {
                     .url
                     .rsplit('/')
                     .next()
-                    // python-build-standalone's names carry the release after a `+`.
+                    // python-build-standalone's names carry the release after a `+`, which its
+                    // addresses spell `%2B`.
+                    .map(|n| n.replace("%2B", "+"))
                     .filter(|n| !n.starts_with('.') && n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+')))
-                    .unwrap_or(fallback)
-                    .to_string()
+                    .unwrap_or_else(|| fallback.to_string())
             }
             None => String::new(),
         };
@@ -616,6 +617,10 @@ mod tests {
         // Unpacked, but the packages never went in (no marker): only they are left of the engine.
         let layout = Layout::new(&m, &mac).unwrap();
         assert!(layout.python.ends_with("python/bin/python3") && layout.script.ends_with("ComfyUI/main.py"));
+        // The pinned Python's address spells its `+` as `%2B`: the archive is still named after it.
+        let pinned = Layout::new(manifest(), &mac).unwrap();
+        let name = pinned.archive.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("cpython-") && name.contains('+') && name.ends_with("-install_only.tar.gz"), "{name}");
         let disk = Fake([(layout.python.clone(), 1), (layout.script.clone(), 1)].into_iter().collect());
         let p = plan(&m, &mac, &disk).unwrap();
         let state = |key: &str| p.steps.iter().find(|s| s.step.key() == key).map(|s| s.done);
