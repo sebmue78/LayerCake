@@ -1,0 +1,65 @@
+# LayerCake for macOS: pins the macOS engine (once), tests the setup crate on a Mac, and builds
+# LayerCake.app on a DMG (ad-hoc signed unless signing secrets are set up) as a build artifact.
+name: macOS
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pin-engine:
+    # The manifest pins every download by size and sha256. When it has no macOS engine yet, this
+    # downloads python-build-standalone's Apple silicon Python and ComfyUI's source release for
+    # the pinned version, checks them, puts the engine together once as the app would (pip from
+    # PyPI, `import torch`) to measure it, and commits the pins to the pull request's branch.
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: macos-14
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.head_ref }}
+      - name: Pin the macOS engine if the manifest has none
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if python3 -I -c "import json,sys; sys.exit(0 if 'macos_arm64' in json.load(open('crates/aisetup/manifest.json'))['comfy']['assets'] else 1)"; then
+            echo "The macOS engine is pinned already."
+            exit 0
+          fi
+          python3 -I scripts/pin-macos-engine.py --measure
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "aisetup: pin the macOS engine (python-build-standalone and ComfyUI source)"
+          git push
+
+  build:
+    needs: pin-engine
+    if: always() && needs.pin-engine.result != 'failure' && needs.pin-engine.result != 'cancelled'
+    runs-on: macos-14
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The pull request's branch as it is now, with the pins the job above may have added.
+          ref: ${{ github.head_ref || github.ref }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Test the Local AI setup
+        run: cargo test --locked -p photocraft-aisetup
+      - name: Build LayerCake.app and the DMG
+        run: packaging/macos/package.sh --arch aarch64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: layercake-macos-aarch64
+          path: dist/release/*.dmg
+          if-no-files-found: error

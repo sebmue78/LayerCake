@@ -24,6 +24,10 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 sha2 = "0.11"
 # Reads ComfyUI's portable build, a 7z archive (Apache-2.0). Pure Rust: no bundled 7z.exe.
 sevenz-rust2 = { version = "0.24", default-features = false }
+# The macOS build: python-build-standalone's Python and ComfyUI's source release are .tar.gz
+# (tar: MIT OR Apache-2.0; flate2: MIT OR Apache-2.0).
+tar = { version = "0.4", default-features = false }
+flate2 = { workspace = true }
 # Free space on the drive a folder is on (MIT OR Apache-2.0).
 fs4 = { version = "1", default-features = false, features = ["sync"] }
 # PKCE's verifier and the sign-in's state for Sign in with Hugging Face (MIT OR Apache-2.0).

@@ -1,0 +1,77 @@
+# Keeps LayerCake close to LayerShop (and through it PhotoCraft): once a week, and on demand,
+# merges LayerShop's main into a branch and opens a pull request for it. Nothing reaches main
+# without that pull request being merged by hand.
+name: Upstream sync
+
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      UPSTREAM: https://github.com/SlavomirDurej/layershop
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Merge LayerShop's main into a sync branch
+        id: merge
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch --no-tags "$UPSTREAM" main:refs/remotes/upstream/main
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "Up to date with LayerShop."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          upstream_sha="$(git rev-parse --short upstream/main)"
+          branch="upstream-sync/$upstream_sha"
+          if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
+            echo "A sync branch for $upstream_sha exists already."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git switch -c "$branch"
+          if git merge --no-ff --no-edit -m "Merge LayerShop $upstream_sha" upstream/main; then
+            conflict=false
+          else
+            # Conflicts are left for a person: the branch then carries LayerShop's main as it is,
+            # and the pull request shows what conflicts with LayerCake.
+            git merge --abort
+            git reset --hard upstream/main
+            conflict=true
+          fi
+          git push origin "$branch"
+          {
+            echo "changed=true"
+            echo "branch=$branch"
+            echo "sha=$upstream_sha"
+            echo "conflict=$conflict"
+          } >> "$GITHUB_OUTPUT"
+      - name: Open the pull request
+        if: steps.merge.outputs.changed == 'true'
+        run: |
+          body="LayerShop's \`main\` at ${{ steps.merge.outputs.sha }} ($UPSTREAM), with the PhotoCraft releases it has taken in."
+          if [ "${{ steps.merge.outputs.conflict }}" = "true" ]; then
+            body="$body
+
+          **The merge conflicts with LayerCake's changes.** This branch is LayerShop's main as it is; resolve the conflicts in this pull request before merging."
+          fi
+          gh api "repos/${{ github.repository }}/pulls" \
+            -f title="Sync with LayerShop ${{ steps.merge.outputs.sha }}" \
+            -f head="${{ steps.merge.outputs.branch }}" \
+            -f base="${{ github.event.repository.default_branch }}" \
+            -f body="$body"

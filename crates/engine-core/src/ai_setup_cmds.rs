@@ -381,7 +381,7 @@ mod native {
         };
         let variant = text_param(p, "variant", cmd)?
             .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| if record.choices.variant.is_empty() { "nvidia".into() } else { record.choices.variant.clone() });
+            .unwrap_or_else(|| if record.choices.variant.is_empty() { super::default_variant().into() } else { record.choices.variant.clone() });
         if route == Route::Managed && !m.comfy.assets.contains_key(&variant) {
             let known: Vec<&str> = m.comfy.assets.keys().map(String::as_str).collect();
             return Err(bad(cmd, format!("`variant` must be {}", known.join("|"))));
@@ -491,6 +491,7 @@ mod native {
         let own = (record.choices.route == Route::Managed && record.port != 0).then(|| runtime::url(record.port));
         urls.retain(|u| !u.is_empty() && Some(u) != own.as_ref());
         let defaults = json!({"engineDir": env.engine_dir, "modelsDir": env.models_dir});
+        let builds: Vec<String> = m.comfy.assets.keys().cloned().collect();
         crate::jobs::run(
             s,
             "Check This PC",
@@ -505,8 +506,19 @@ mod native {
             move |_, found: probe::Probe| {
                 let (variant, tried) = found.variant();
                 let vram_gb = found.gpu().and_then(|g| g.vram_mb).map(|mb| (mb as f64 / 1024.0).round() as u64);
+                // The system allows it, and this build's manifest has an engine for it.
+                let can_install = found.can_install() && builds.iter().any(|b| b == variant);
+                let mut checks = found.checks();
+                if found.can_install()
+                    && !can_install
+                    && let Some(row) = checks.iter_mut().find(|c| c.id == "os")
+                {
+                    row.level = probe::Level::Stop;
+                    row.detail = "This version of the app has no engine for this system yet. Use my ComfyUI works here.".into();
+                    row.value = "use your own".into();
+                }
                 Ok(json!({
-                    "probe": found, "checks": found.checks(), "variant": variant, "variantTested": tried, "canInstall": found.can_install(),
+                    "probe": found, "checks": checks, "variant": variant, "variantTested": tried, "canInstall": can_install,
                     "gpuUsable": found.usable_gpu().is_some(),
                     "vramGb": vram_gb, "defaults": defaults,
                 }))
@@ -1215,7 +1227,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Check This PC for Local AI",
             menu: &[],
             shortcut: None,
-            params: r##"{} → {probe:{os:{name,version,sixtyFourBit,windows},gpus:[{name,vendor,vramMb,driver}],drives:[{name,free,total}],comfy:{running:[url],installed:{python,folder,args}?,models:[folder] (where it reads model files, where it saves new ones first)},hosts:[{name,ok,note}]},checks:[{id:os|gpu|disk|comfy|net,level:ok|info|warn|stop,title,detail,value}],variant (the ComfyUI build for the graphics card),variantTested,canInstall,gpuUsable (a graphics card the engine can use; without one a new ComfyUI installs only with cpu:true),vramGb,defaults:{engineDir,modelsDir}}: what this machine has for running local models. Changes nothing"##,
+            params: r##"{} → {probe:{os:{name,version,sixtyFourBit,windows,appleSilicon},gpus:[{name,vendor,vramMb,driver}],drives:[{name,free,total}],comfy:{running:[url],installed:{python,folder,args}?,models:[folder] (where it reads model files, where it saves new ones first)},hosts:[{name,ok,note}]},checks:[{id:os|gpu|disk|comfy|net,level:ok|info|warn|stop,title,detail,value}],variant (the ComfyUI build for the graphics card, or macos_arm64 on a Mac with Apple silicon),variantTested,canInstall (the system allows it and this build has an engine for it),gpuUsable (a graphics card the engine can use; without one a new ComfyUI installs only with cpu:true),vramGb,defaults:{engineDir,modelsDir}}: what this machine has for running local models. Changes nothing"##,
             enabled: can_install,
             run: imp::probe,
             journal: false,
@@ -1235,7 +1247,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Plan Local AI Setup",
             menu: &[],
             shortcut: None,
-            params: r##"{"models":[id,…]?=the last setup's,"route":"managed|existing"?,"engineDir":str?,"modelsDir":str?,"variant":"nvidia|nvidia_cu126|amd|intel"?,"cpu":bool=false (managed: run the engine on the processor, for a PC with no graphics card it can use),"recheck":bool=false,"url":str? (existing: the server, as Start takes it),"launch":{…}? (existing: how it was started, as Start takes it),"serverFiles":{folder:[file,…]}? (existing: what the server has),"extraModelsDirs":[path,…]?=the last setup's (managed: the user's own models folders, see ai.setup.modelFolders)} → {steps:[{step,label,bytes,have,done,recheck,skipped,linked (the user's folder that has the file, so it is not downloaded)?}],models:[{id,name,skipped}],downloadBytes,engineBytes,modelsBytes,engineFree,modelsFree,problems:[str],folderProblems:[str] (only other folders fix these),modelProblems:[str] (fewer models fix these)}: what a setup would download and the room it needs, given what is already on disk. Changes nothing"##,
+            params: r##"{"models":[id,…]?=the last setup's,"route":"managed|existing"?,"engineDir":str?,"modelsDir":str?,"variant":"nvidia|nvidia_cu126|amd|intel|macos_arm64"?,"cpu":bool=false (managed: run the engine on the processor, for a PC with no graphics card it can use),"recheck":bool=false,"url":str? (existing: the server, as Start takes it),"launch":{…}? (existing: how it was started, as Start takes it),"serverFiles":{folder:[file,…]}? (existing: what the server has),"extraModelsDirs":[path,…]?=the last setup's (managed: the user's own models folders, see ai.setup.modelFolders)} → {steps:[{step,label,bytes,have,done,recheck,skipped,linked (the user's folder that has the file, so it is not downloaded)?}],models:[{id,name,skipped}],downloadBytes,engineBytes,modelsBytes,engineFree,modelsFree,problems:[str],folderProblems:[str] (only other folders fix these),modelProblems:[str] (fewer models fix these)}: what a setup would download and the room it needs, given what is already on disk. Changes nothing"##,
             enabled: can_install,
             run: imp::plan_cmd,
             journal: false,
@@ -1375,3 +1387,9 @@ pub fn specs() -> Vec<CommandSpec> {
 
 #[cfg(test)]
 mod tests;
+
+/// The engine build a setup takes when none was chosen: this system's.
+#[cfg(not(target_arch = "wasm32"))]
+fn default_variant() -> &'static str {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) { photocraft_aisetup::manifest::MACOS_VARIANT } else { "nvidia" }
+}

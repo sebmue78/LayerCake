@@ -24,6 +24,7 @@ use crate::plan::{self, Choices, Layout, Plan, Planned, PlannedModel, RealDisk, 
 use crate::runtime::{self, Marker};
 use crate::state::{self, Phase};
 use crate::unpack::{self, Limits};
+use crate::{packages, targz};
 use crate::vcrt;
 use crate::{Error, Result, configure, human_bytes};
 
@@ -401,6 +402,11 @@ fn fetch_step(env: &Env, job: &Job, layout: &Layout, shared: &Shared, index: usi
             let asset = job.manifest.asset(&job.choices.variant)?;
             (asset.url.as_str(), asset.size, asset.sha256.as_str(), layout.archive.clone(), None)
         }
+        Step::FetchSource => {
+            let asset = job.manifest.asset(&job.choices.variant)?;
+            let source = asset.source.as_ref().ok_or_else(|| Error::Config(format!("the `{}` build has no ComfyUI source", job.choices.variant)))?;
+            (source.url.as_str(), source.size, source.sha256.as_str(), layout.source_archive.clone(), None)
+        }
         Step::FetchFile(key) => {
             let file = job.manifest.files.get(key).ok_or_else(|| Error::Config(format!("`{key}` is not a model file")))?;
             // The token is only for the files that need it.
@@ -438,14 +444,23 @@ fn unpack_step(job: &Job, layout: &Layout, shared: &Shared, index: usize, stop: 
     shared.set(index, StepState::Active, "");
     let asset = job.manifest.asset(&job.choices.variant)?;
     let marker = Marker { version: job.manifest.comfy.version.clone(), variant: job.choices.variant.clone(), sha256: asset.sha256.clone() };
-    let python = job.manifest.comfy.python.split('/').fold(PathBuf::new(), |p, part| p.join(part));
+    let python_rel = asset.python_in(&job.manifest.comfy);
+    let script_rel = asset.script_in(&job.manifest.comfy);
+    let rel = |r: &str| r.split('/').fold(PathBuf::new(), |p, part| p.join(part));
+    let (python, script) = (rel(python_rel), rel(script_rel));
+    let macos = asset.is_macos();
     let finish = |staging: &Path| {
         // An archive that unpacks without the Python it is started with is not an engine.
         if !staging.join(&python).is_file() {
-            return Err(Error::Archive(format!(
-                "The engine archive has no `{}`: it is not the build this version of the app installs.",
-                job.manifest.comfy.python
-            )));
+            return Err(Error::Archive(format!("The engine archive has no `{python_rel}`: it is not the build this version of the app installs.")));
+        }
+        if macos {
+            // The marker comes once the packages are in ([`packages_step`]).
+            return if staging.join(&script).is_file() {
+                Ok(())
+            } else {
+                Err(Error::Archive(format!("ComfyUI's source archive has no `{script_rel}`: it is not the release this version of the app installs.")))
+            };
         }
         runtime::write_marker(staging, &marker)
     };
@@ -457,22 +472,52 @@ fn unpack_step(job: &Job, layout: &Layout, shared: &Shared, index: usize, stop: 
     if let Some(name) = layout.engine_root.file_name() {
         let _ = runtime::remove_folder(&layout.engine_root.with_file_name(format!("{}{}", name.to_string_lossy(), runtime::REMOVING)));
     }
-    let done =
-        unpack::unpack(&layout.archive, &layout.engine_root, &Limits::default(), stop, &|done, total| shared.bytes(index, done.min(total), false), &finish);
+    let total = asset.unpacked_bytes.max(1);
+    let done = if macos {
+        // A .tar.gz says how far it is only in compressed bytes: the row shows that share.
+        let parts = [targz::Part { archive: &layout.archive, into: "python" }, targz::Part { archive: &layout.source_archive, into: "ComfyUI" }];
+        let scaled = |done: u64, of: u64| shared.bytes(index, ((done as f64 / of.max(1) as f64) * total as f64) as u64, false);
+        targz::unpack(&parts, &layout.engine_root, &Limits::default(), stop, &scaled, &finish)
+    } else {
+        unpack::unpack(&layout.archive, &layout.engine_root, &Limits::default(), stop, &|done, total| shared.bytes(index, done.min(total), false), &finish)
+    };
+    let archives: &[&Path] = if macos { &[&layout.archive, &layout.source_archive] } else { &[&layout.archive] };
     match done {
         Ok(_) => {
-            // 2 GB the engine no longer needs.
-            let _ = std::fs::remove_file(&layout.archive);
+            // Gigabytes the engine no longer needs.
+            for a in archives {
+                let _ = std::fs::remove_file(a);
+            }
             Ok(())
         }
         Err(Error::Archive(why)) => {
             // Its checksum was right when it arrived: damaged since, or not what was expected.
             // Either way the next try starts from a fresh download.
-            let _ = std::fs::remove_file(&layout.archive);
+            for a in archives {
+                let _ = std::fs::remove_file(a);
+            }
             Err(Error::Archive(why))
         }
         Err(e) => Err(e),
     }
+}
+
+/// macOS: install ComfyUI's Python packages into the engine's own Python, then mark the engine
+/// whole.
+fn packages_step(job: &Job, layout: &Layout, shared: &Shared, index: usize, stop: &dyn Fn() -> bool) -> Result<()> {
+    shared.set(index, StepState::Active, "Starting pip");
+    shared.message("Installing the engine's Python packages");
+    let asset = job.manifest.asset(&job.choices.variant)?;
+    let requirements = layout.script.parent().map(|d| d.join("requirements.txt")).unwrap_or_default();
+    let result = packages::install(&layout.python, &layout.engine_root, &requirements, stop, &|words| shared.note(index, words));
+    if let Err(Error::Archive(why)) = result {
+        // Not whole: the next run unpacks it again from fresh downloads.
+        let _ = runtime::remove_folder(&layout.engine_root);
+        return Err(Error::Archive(why));
+    }
+    result?;
+    let marker = Marker { version: job.manifest.comfy.version.clone(), variant: job.choices.variant.clone(), sha256: asset.sha256.clone() };
+    runtime::write_marker(&layout.engine_root, &marker)
 }
 
 fn index_of(plan: &Plan, step: &Step) -> Option<usize> {
@@ -530,15 +575,17 @@ fn run(env: &Env, job: &Job, shared: &Shared) -> Result<Outcome> {
         };
         let spawned = [scope.spawn(worker), scope.spawn(worker)];
         if let (true, Some(unpack_index)) = (managed, index_of(&plan, &Step::UnpackRuntime).filter(|i| plan.steps.get(*i).is_some_and(|s| !s.done))) {
-            // Wait for the archive (it may be there already), then unpack beside the downloads.
-            let fetched = index_of(&plan, &Step::FetchRuntime);
+            // Wait for the archives (they may be there already), then unpack beside the downloads.
+            let fetched = [index_of(&plan, &Step::FetchRuntime), index_of(&plan, &Step::FetchSource)];
             let ready = loop {
-                match fetched.and_then(|i| shared.state_of(i)) {
-                    Some(StepState::Done) | None => break true,
-                    Some(StepState::Failed | StepState::Skipped) => break false,
-                    _ if stop() => break false,
-                    _ => std::thread::sleep(Duration::from_millis(50)),
+                let states: Vec<Option<StepState>> = fetched.iter().map(|i| i.and_then(|i| shared.state_of(i))).collect();
+                if states.iter().all(|s| matches!(s, Some(StepState::Done) | None)) {
+                    break true;
                 }
+                if states.iter().any(|s| matches!(s, Some(StepState::Failed | StepState::Skipped))) || stop() {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(50));
             };
             if ready && !stop() {
                 match unpack_step(job, &layout, shared, unpack_index, &stop) {
@@ -561,6 +608,21 @@ fn run(env: &Env, job: &Job, shared: &Shared) -> Result<Outcome> {
     }
     if let Some(e) = failure.lock().unwrap_or_else(PoisonError::into_inner).take() {
         return Err(e);
+    }
+
+    // ----- macOS: the engine's Python packages -----
+    if let Some(i) = index_of(&plan, &Step::InstallPackages).filter(|i| plan.steps.get(*i).is_some_and(|s| !s.done)) {
+        match packages_step(job, &layout, shared, i, &|| shared.cancelled()) {
+            Ok(()) => shared.set(i, StepState::Done, ""),
+            Err(Error::Cancelled) => {
+                shared.set(i, StepState::Pending, "");
+                return Err(Error::Cancelled);
+            }
+            Err(e) => {
+                shared.set(i, StepState::Failed, &e.to_string());
+                return Err(e);
+            }
+        }
     }
 
     // ----- where the engine finds the models -----
@@ -588,7 +650,7 @@ fn run(env: &Env, job: &Job, shared: &Shared) -> Result<Outcome> {
             runtime::free_port(runtime::FIRST_PORT)
                 .ok_or_else(|| Error::Engine("No free port was found for the engine (8190 to 8389 are all taken).".into()))?
         };
-        (runtime::url(port), Some(runtime::launch(&job.manifest, &layout, job.choices.cpu)), port)
+        (runtime::url(port), Some(runtime::launch(&job.manifest, &layout, &job.choices.variant, job.choices.cpu)), port)
     } else {
         (job.url.clone(), job.launch.clone(), 0)
     };

@@ -1,3 +1,6 @@
+> [!NOTE]
+> **LayerCake** is a fork of LayerShop with a macOS build: see [docs/macos.md](docs/macos.md). Everything below is LayerShop's own README.
+
 <h1 align="center">LayerShop</h1>
 
 <p align="center">
