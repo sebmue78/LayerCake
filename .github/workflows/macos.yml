@@ -22,7 +22,7 @@ jobs:
     # the pinned version, checks them, puts the engine together once as the app would (pip from
     # PyPI, `import torch`) to measure it, and commits the pins to the pull request's branch.
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: macos-14
+    runs-on: macos-latest
     permissions:
       contents: write
     steps:
@@ -46,7 +46,7 @@ jobs:
   build:
     needs: pin-engine
     if: always() && needs.pin-engine.result != 'failure' && needs.pin-engine.result != 'cancelled'
-    runs-on: macos-14
+    runs-on: macos-latest
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
