@@ -92,6 +92,23 @@ pub struct ModelEntry {
     pub min_comfy: String,
 }
 
+/// The asset key of the macOS build (Apple silicon).
+pub const MACOS_VARIANT: &str = "macos_arm64";
+/// Where the macOS build's Python comes from: python-build-standalone's own GitHub releases
+/// (the relocatable CPython that `uv` installs too).
+const MACOS_PYTHON_PREFIX: &str = "https://github.com/astral-sh/python-build-standalone/releases/download/";
+/// Where ComfyUI's own source releases are: the tag the manifest pins, nothing else.
+const COMFY_SOURCE_PREFIX: &str = "https://github.com/Comfy-Org/ComfyUI/archive/refs/tags/v";
+
+/// A second archive a build is made of (macOS: ComfyUI's source release).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Source {
+    pub url: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
 /// One build of the runtime.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -99,13 +116,43 @@ pub struct Asset {
     pub url: String,
     pub size: u64,
     pub sha256: String,
-    /// What the build takes on disk once unpacked.
+    /// What the build takes on disk once unpacked (macOS: with its Python packages installed).
     #[serde(default)]
     pub unpacked_bytes: u64,
     /// The longest path inside the build (without its top folder), for the "path too long"
     /// check before anything is downloaded. 0: not measured.
     #[serde(default)]
     pub longest_path: u32,
+    /// The system the build runs on: empty or `windows` (ComfyUI's portable 7z, everything
+    /// inside it), or `macos`: a relocatable Python (`url`, a .tar.gz), ComfyUI's source release
+    /// beside it ([`Asset::source`]), and ComfyUI's Python packages installed from PyPI by that
+    /// Python's own pip.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub platform: String,
+    /// Inside the unpacked build, when it is not [`Comfy::python`] / [`Comfy::script`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub python: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub script: String,
+    /// macOS: ComfyUI's source release, unpacked into `ComfyUI` beside the Python.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Source>,
+}
+
+impl Asset {
+    /// The macOS build: Python and ComfyUI's source, with packages installed after unpacking.
+    pub fn is_macos(&self) -> bool {
+        self.platform == "macos"
+    }
+
+    /// Inside the unpacked build: its Python, and the script it runs.
+    pub fn python_in<'a>(&'a self, comfy: &'a Comfy) -> &'a str {
+        if self.python.is_empty() { &comfy.python } else { &self.python }
+    }
+
+    pub fn script_in<'a>(&'a self, comfy: &'a Comfy) -> &'a str {
+        if self.script.is_empty() { &comfy.script } else { &self.script }
+    }
 }
 
 /// The pinned ComfyUI: a release works with exactly the version its workflows were tested on.
@@ -116,7 +163,8 @@ pub struct Comfy {
     /// Inside the unpacked build: its Python, and the script it runs.
     pub python: String,
     pub script: String,
-    /// By graphics card: `nvidia`, `nvidia_cu126`, `amd`, `intel`.
+    /// By graphics card: `nvidia`, `nvidia_cu126`, `amd`, `intel`; and by system:
+    /// [`MACOS_VARIANT`].
     pub assets: BTreeMap<String, Asset>,
 }
 
@@ -182,9 +230,9 @@ impl Manifest {
         if !version_ok {
             return Err(bad("the ComfyUI version is not a version number"));
         }
+        let inside = |rel: &str| !rel.is_empty() && rel.split('/').all(|part| !part.is_empty() && part != "." && part != ".." && !part.contains(['\\', ':']));
         for rel in [&m.comfy.python, &m.comfy.script] {
-            let plain = !rel.is_empty() && rel.split('/').all(|part| !part.is_empty() && part != "." && part != ".." && !part.contains(['\\', ':']));
-            if !plain {
+            if !inside(rel) {
                 return Err(bad(format!("`{rel}` is not a path inside the ComfyUI build")));
             }
         }
@@ -192,11 +240,36 @@ impl Manifest {
             return Err(bad("it has no ComfyUI build"));
         }
         for (name, asset) in &m.comfy.assets {
-            if !on_host(&asset.url, ASSET_HOST) || !asset.url.ends_with(".7z") {
-                return Err(bad(format!("the `{name}` build is not a .7z on https://{ASSET_HOST}")));
-            }
             if asset.size == 0 || asset.size > MAX_FILE_BYTES || !is_sha256(&asset.sha256) {
                 return Err(bad(format!("the `{name}` build has no usable size or sha256")));
+            }
+            for rel in [&asset.python, &asset.script] {
+                if !rel.is_empty() && !inside(rel) {
+                    return Err(bad(format!("`{rel}` is not a path inside the `{name}` build")));
+                }
+            }
+            match asset.platform.as_str() {
+                "" | "windows" => {
+                    if !on_host(&asset.url, ASSET_HOST) || !asset.url.ends_with(".7z") || asset.source.is_some() {
+                        return Err(bad(format!("the `{name}` build is not a .7z on https://{ASSET_HOST}")));
+                    }
+                }
+                "macos" => {
+                    // Only the official places: python-build-standalone's releases and ComfyUI's
+                    // own tag for the pinned version.
+                    let python_ok = on_host(&asset.url, ASSET_HOST) && asset.url.starts_with(MACOS_PYTHON_PREFIX) && asset.url.ends_with("-aarch64-apple-darwin-install_only.tar.gz");
+                    if !python_ok {
+                        return Err(bad(format!("the `{name}` build's Python is not an Apple silicon install_only .tar.gz from {MACOS_PYTHON_PREFIX}")));
+                    }
+                    let Some(source) = &asset.source else { return Err(bad(format!("the `{name}` build has no ComfyUI source"))) };
+                    if source.url != format!("{COMFY_SOURCE_PREFIX}{}.tar.gz", m.comfy.version) {
+                        return Err(bad(format!("the `{name}` build's ComfyUI source is not {COMFY_SOURCE_PREFIX}{}.tar.gz", m.comfy.version)));
+                    }
+                    if source.size == 0 || source.size > MAX_FILE_BYTES || !is_sha256(&source.sha256) {
+                        return Err(bad(format!("the `{name}` build's ComfyUI source has no usable size or sha256")));
+                    }
+                }
+                other => return Err(bad(format!("the `{name}` build is for `{other}`, which this build does not know"))),
             }
         }
         for (key, file) in &m.files {
@@ -354,11 +427,15 @@ mod tests {
     fn the_bundled_manifest_is_valid_and_pins_one_comfyui() {
         let m = bundled();
         assert_eq!(m.comfy.version, "0.46.0");
-        assert_eq!(m.comfy.assets.keys().map(String::as_str).collect::<Vec<_>>(), ["amd", "intel", "nvidia", "nvidia_cu126"]);
-        assert!(m.comfy.assets.values().all(|a| a.url.contains("/v0.46.0/")));
+        assert_eq!(m.comfy.assets.keys().map(String::as_str).collect::<Vec<_>>(), ["amd", "intel", MACOS_VARIANT, "nvidia", "nvidia_cu126"]);
+        let windows = || m.comfy.assets.values().filter(|a| !a.is_macos());
+        assert!(windows().all(|a| a.url.contains("/v0.46.0/")));
         assert!(m.asset("nvidia").is_ok() && m.asset("voodoo").is_err());
         // Measured from each archive's header (`--example archive_contents`).
-        assert!(m.comfy.assets.values().all(|a| a.unpacked_bytes > a.size && (100..=200).contains(&a.longest_path)));
+        assert!(windows().all(|a| a.unpacked_bytes > a.size && (100..=200).contains(&a.longest_path)));
+        // The Mac's engine is ComfyUI's source for the same version, measured once put together.
+        let mac = m.asset(MACOS_VARIANT).unwrap();
+        assert!(mac.source.as_ref().is_some_and(|s| s.url.ends_with("/v0.46.0.tar.gz")) && mac.unpacked_bytes > mac.size);
         // Every file is used by a model, by prompt enhancement on this computer, by background
         // removal or by upscaling: nothing is listed that nobody would download.
         let enhancers: Vec<String> = photocraft_aigen::enhance::local::MODELS.iter().map(|x| x.manifest_key()).collect();

@@ -448,6 +448,7 @@ fn probe_with(dir: &Path, comfy: Existing) -> Value {
             version: "10.0.26100".into(),
             sixty_four_bit: true,
             windows: true,
+            apple_silicon: false,
             memory_mb: Some(65_536),
             virtual_mb: Some(75_000),
             paging_managed: Some(true),

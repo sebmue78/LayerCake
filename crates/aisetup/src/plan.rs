@@ -94,8 +94,13 @@ impl Choices {
 pub enum Step {
     /// Download the runtime archive.
     FetchRuntime,
+    /// macOS: download ComfyUI's source release.
+    FetchSource,
     /// Unpack it into the engine folder.
     UnpackRuntime,
+    /// macOS: install ComfyUI's Python packages (PyTorch and the rest) from PyPI into the
+    /// engine's own Python.
+    InstallPackages,
     /// Download a model file (a key of the manifest's files).
     FetchFile(String),
     /// Tell the engine where the models folder is.
@@ -111,7 +116,9 @@ impl Step {
     pub fn key(&self) -> String {
         match self {
             Step::FetchRuntime => "runtime".into(),
+            Step::FetchSource => "source".into(),
             Step::UnpackRuntime => "unpack".into(),
+            Step::InstallPackages => "packages".into(),
             Step::FetchFile(key) => format!("file:{key}"),
             Step::WriteModelPaths => "paths".into(),
             Step::Configure => "configure".into(),
@@ -120,7 +127,7 @@ impl Step {
     }
 
     pub fn is_download(&self) -> bool {
-        matches!(self, Step::FetchRuntime | Step::FetchFile(_))
+        matches!(self, Step::FetchRuntime | Step::FetchSource | Step::FetchFile(_))
     }
 }
 
@@ -220,6 +227,8 @@ pub struct Layout {
     pub engine_root: PathBuf,
     /// The downloaded runtime archive.
     pub archive: PathBuf,
+    /// macOS: the downloaded ComfyUI source archive (empty for a build without one).
+    pub source_archive: PathBuf,
     pub marker: PathBuf,
     pub model_paths: PathBuf,
     pub python: PathBuf,
@@ -241,16 +250,33 @@ impl Layout {
             Route::Existing => PathBuf::new(),
         };
         let engine_root = engine_dir.join(&manifest.comfy.version);
-        let archive_name = match choices.route {
-            Route::Managed => {
-                let url = &manifest.asset(&choices.variant)?.url;
-                url.rsplit('/')
+        let asset = match choices.route {
+            Route::Managed => Some(manifest.asset(&choices.variant)?),
+            Route::Existing => None,
+        };
+        let archive_name = match asset {
+            Some(asset) => {
+                let fallback = if asset.is_macos() { "python.tar.gz" } else { "runtime.7z" };
+                asset
+                    .url
+                    .rsplit('/')
                     .next()
-                    .filter(|n| n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
-                    .unwrap_or("runtime.7z")
-                    .to_string()
+                    // python-build-standalone's names carry the release after a `+`, which its
+                    // addresses spell `%2B`.
+                    .map(|n| n.replace("%2B", "+"))
+                    .filter(|n| !n.starts_with('.') && n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+')))
+                    .unwrap_or_else(|| fallback.to_string())
             }
-            Route::Existing => String::new(),
+            None => String::new(),
+        };
+        let (python, script) = match asset {
+            Some(asset) => (asset.python_in(&manifest.comfy), asset.script_in(&manifest.comfy)),
+            None => (manifest.comfy.python.as_str(), manifest.comfy.script.as_str()),
+        };
+        // GitHub names every source archive after its tag alone (`v0.46.0.tar.gz`).
+        let source_archive = match asset.and_then(|a| a.source.as_ref()) {
+            Some(_) => engine_dir.join(format!("ComfyUI-{}-source.tar.gz", manifest.comfy.version)),
+            None => PathBuf::new(),
         };
         let inside = |rel: &str| rel.split('/').fold(engine_root.clone(), |p, part| p.join(part));
         let extra_models = match choices.route {
@@ -259,10 +285,11 @@ impl Layout {
         };
         Ok(Layout {
             archive: engine_dir.join(archive_name),
+            source_archive,
             marker: engine_root.join(MARKER),
             model_paths: engine_root.join(MODEL_PATHS),
-            python: inside(&manifest.comfy.python),
-            script: inside(&manifest.comfy.script),
+            python: inside(python),
+            script: inside(script),
             engine_dir,
             engine_root,
             models_dir,
@@ -381,8 +408,12 @@ pub fn plan(manifest: &Manifest, choices: &Choices, disk: &dyn Disk) -> Result<P
         let asset = manifest.asset(&choices.variant)?;
         // The marker with what the engine is started with: an uninstall that ran into a running
         // engine has been seen to leave the marker and the Python but not ComfyUI's own files.
-        let installed = [&layout.marker, &layout.python, &layout.script].into_iter().all(|f| disk.len(f).is_some());
-        let fetched = installed || disk.len(&layout.archive) == Some(asset.size);
+        let unpacked_files = [&layout.python, &layout.script].into_iter().all(|f| disk.len(f).is_some());
+        let installed = unpacked_files && disk.len(&layout.marker).is_some();
+        // macOS: the marker is written once the packages are in, so an unpacked engine without it
+        // only needs its packages; elsewhere the marker comes with the unpack.
+        let unpacked = if asset.is_macos() { unpacked_files } else { installed };
+        let fetched = unpacked || disk.len(&layout.archive) == Some(asset.size);
         let have = if fetched { 0 } else { disk.len(&part_of(&layout.archive)).unwrap_or(0).min(asset.size) };
         out.steps.push(Planned {
             step: Step::FetchRuntime,
@@ -394,23 +425,54 @@ pub fn plan(manifest: &Manifest, choices: &Choices, disk: &dyn Disk) -> Result<P
             skipped: None,
             linked: None,
         });
+        // macOS: ComfyUI's own source, beside the Python.
+        let mut source_left = 0u64;
+        if let Some(source) = &asset.source {
+            let fetched = unpacked || disk.len(&layout.source_archive) == Some(source.size);
+            let have = if fetched { 0 } else { disk.len(&part_of(&layout.source_archive)).unwrap_or(0).min(source.size) };
+            source_left = if fetched { 0 } else { source.size.saturating_sub(have) };
+            out.steps.push(Planned {
+                step: Step::FetchSource,
+                label: format!("ComfyUI {} source", manifest.comfy.version),
+                bytes: source.size,
+                have,
+                done: fetched,
+                recheck: false,
+                skipped: None,
+                linked: None,
+            });
+        }
         out.steps.push(Planned {
             step: Step::UnpackRuntime,
             label: "Unpack the engine".into(),
             bytes: asset.unpacked_bytes,
             have: 0,
-            done: installed,
+            done: unpacked,
             recheck: false,
             skipped: None,
             linked: None,
         });
+        if asset.is_macos() {
+            out.steps.push(Planned {
+                step: Step::InstallPackages,
+                label: "Install PyTorch and ComfyUI's Python packages".into(),
+                bytes: 0,
+                have: 0,
+                done: installed,
+                recheck: false,
+                skipped: None,
+                linked: None,
+            });
+        }
         if !installed {
             // The archive is deleted once it is unpacked, but both are on the drive for a while.
-            out.engine_bytes = asset.unpacked_bytes.saturating_add(if fetched { 0 } else { asset.size.saturating_sub(have) });
+            let archive_left = if fetched { 0 } else { asset.size.saturating_sub(have) };
+            out.engine_bytes = asset.unpacked_bytes.saturating_add(archive_left).saturating_add(source_left);
         }
         if !fetched {
             out.download_bytes = out.download_bytes.saturating_add(asset.size.saturating_sub(have));
         }
+        out.download_bytes = out.download_bytes.saturating_add(source_left);
     }
 
     // Gated files first: they start while a sign-in is fresh (its access token lasts hours, and
@@ -525,6 +587,64 @@ mod tests {
         // Without the test image the last step is left out.
         let quiet = plan(m, &Choices { test_image: false, ..choices(&["qwen-image-2-1"]) }, &Fake::default()).unwrap();
         assert_eq!(keys(&quiet).last().map(String::as_str), Some("configure"));
+    }
+
+    /// The bundled manifest with a macOS build added (its pins are made up).
+    pub(crate) fn with_mac() -> Manifest {
+        let mut v: serde_json::Value = serde_json::to_value(manifest()).unwrap();
+        let version = manifest().comfy.version.clone();
+        v["comfy"]["assets"][crate::manifest::MACOS_VARIANT] = serde_json::json!({
+            "platform": "macos",
+            "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261208/cpython-3.12.12+20261208-aarch64-apple-darwin-install_only.tar.gz",
+            "size": 17_000_000u64, "sha256": "a".repeat(64), "unpackedBytes": 5_000_000_000u64,
+            "python": "python/bin/python3", "script": "ComfyUI/main.py",
+            "source": {"url": format!("https://github.com/Comfy-Org/ComfyUI/archive/refs/tags/v{version}.tar.gz"), "size": 9_000_000u64, "sha256": "b".repeat(64)}
+        });
+        Manifest::parse(&v.to_string()).unwrap()
+    }
+
+    #[test]
+    fn a_mac_gets_python_and_comfyui_then_its_packages() {
+        let m = with_mac();
+        let mac = Choices { variant: crate::manifest::MACOS_VARIANT.into(), ..choices(&["qwen-image-2-1"]) };
+        let p = plan(&m, &mac, &Fake::default()).unwrap();
+        let k = keys(&p);
+        let at = |key: &str| k.iter().position(|x| x == key).unwrap();
+        assert!(at("runtime") < at("unpack") && at("source") < at("unpack") && at("unpack") < at("packages") && at("packages") < at("paths"));
+        let asset = m.asset(crate::manifest::MACOS_VARIANT).unwrap();
+        let source = asset.source.as_ref().unwrap().size;
+        assert!(p.download_bytes > asset.size + source, "both archives and the models are downloaded");
+        // Unpacked, but the packages never went in (no marker): only they are left of the engine.
+        let layout = Layout::new(&m, &mac).unwrap();
+        assert!(layout.python.ends_with("python/bin/python3") && layout.script.ends_with("ComfyUI/main.py"));
+        // The pinned Python's address spells its `+` as `%2B`: the archive is still named after it.
+        let pinned = Layout::new(manifest(), &mac).unwrap();
+        let name = pinned.archive.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("cpython-") && name.contains('+') && name.ends_with("-install_only.tar.gz"), "{name}");
+        let disk = Fake([(layout.python.clone(), 1), (layout.script.clone(), 1)].into_iter().collect());
+        let p = plan(&m, &mac, &disk).unwrap();
+        let state = |key: &str| p.steps.iter().find(|s| s.step.key() == key).map(|s| s.done);
+        assert_eq!([state("runtime"), state("source"), state("unpack"), state("packages")], [Some(true), Some(true), Some(true), Some(false)]);
+        // With the marker the engine is whole.
+        let mut whole = disk.0.clone();
+        whole.insert(layout.marker.clone(), 1);
+        assert_eq!(plan(&m, &mac, &Fake(whole)).unwrap().steps.iter().find(|s| s.step == Step::InstallPackages).map(|s| s.done), Some(true));
+    }
+
+    #[test]
+    fn a_mac_build_comes_only_from_the_official_places() {
+        let good = serde_json::to_value(with_mac()).unwrap();
+        let mac = crate::manifest::MACOS_VARIANT;
+        let swaps: [(&str, &str); 3] = [
+            ("/url", "https://github.com/someone/python/releases/download/1/cpython-3.12.12+1-aarch64-apple-darwin-install_only.tar.gz"),
+            ("/source/url", "https://github.com/someone/ComfyUI/archive/refs/tags/v0.46.0.tar.gz"),
+            ("/url", "https://github.com/astral-sh/python-build-standalone/releases/download/20261208/cpython-3.12.12+20261208-x86_64-apple-darwin-install_only.tar.gz"),
+        ];
+        for (at, url) in swaps {
+            let mut v = good.clone();
+            *v.pointer_mut(&format!("/comfy/assets/{mac}{at}")).unwrap() = url.into();
+            assert!(Manifest::parse(&v.to_string()).is_err(), "{url}");
+        }
     }
 
     #[test]

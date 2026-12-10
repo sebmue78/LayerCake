@@ -1019,9 +1019,40 @@ mod native {
             .collect()
     }
 
+    /// The processes on this Mac, from `ps`: the program's path (`comm`, which may hold spaces,
+    /// as `~/Library/Application Support` does) and its command line, read in two passes and
+    /// joined by process id. The working folder is not told.
+    #[cfg(target_os = "macos")]
+    fn python_processes() -> Vec<Proc> {
+        let ps = |field: &str| {
+            Command::new("ps")
+                .args(["-axww", "-o", &format!("pid=,ppid=,{field}=")])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default()
+        };
+        let split = |line: &str| {
+            let mut f = line.trim_start().splitn(2, char::is_whitespace);
+            let pid: u32 = f.next()?.parse().ok()?;
+            let rest = f.next()?.trim_start();
+            let mut g = rest.splitn(2, char::is_whitespace);
+            let parent: u32 = g.next()?.parse().ok()?;
+            Some((pid, parent, g.next().unwrap_or("").trim().to_string()))
+        };
+        let commands: std::collections::HashMap<u32, String> = ps("args").lines().filter_map(split).map(|(pid, _, cmd)| (pid, cmd)).collect();
+        ps("comm")
+            .lines()
+            .filter_map(split)
+            .map(|(pid, parent, exe)| Proc { pid, parent, cmd: commands.get(&pid).cloned().unwrap_or_default(), exe, cwd: String::new() })
+            .take(20_000)
+            .collect()
+    }
+
     /// The processes on this machine (Linux: `/proc`; elsewhere none, and the user fills the
     /// settings in by hand).
-    #[cfg(not(windows))]
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     fn python_processes() -> Vec<Proc> {
         let Ok(dir) = std::fs::read_dir("/proc") else { return Vec::new() };
         dir.flatten()

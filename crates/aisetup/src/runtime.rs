@@ -166,17 +166,22 @@ pub fn list_all_models(models_dir: &Path, extra: &[PathBuf]) -> BTreeMap<String,
 /// How the installed engine is started: the portable build's own command line (its
 /// `run_nvidia_gpu.bat`), without the browser it would open, with the models folder added.
 /// `cpu`: on the processor, as its `run_cpu.bat` does, for a PC without a graphics card it can use.
-pub fn launch(manifest: &Manifest, layout: &Layout, cpu: bool) -> Launch {
-    let script = manifest.comfy.script.replace('/', std::path::MAIN_SEPARATOR_STR);
+/// The macOS build (`variant`) is started the same way without the Windows-only flag; PyTorch
+/// finds the Mac's graphics (Metal) by itself.
+pub fn launch(manifest: &Manifest, layout: &Layout, variant: &str, cpu: bool) -> Launch {
+    let asset = manifest.asset(variant).ok();
+    let macos = asset.is_some_and(crate::manifest::Asset::is_macos);
+    let script_rel = asset.map_or(manifest.comfy.script.as_str(), |a| a.script_in(&manifest.comfy));
+    let script = script_rel.replace('/', std::path::MAIN_SEPARATOR_STR);
     let mut args = vec![
         // Python's `-s`: the user's own site-packages stay out of the engine.
         "-s".to_string(),
         script,
-        "--windows-standalone-build".into(),
-        "--disable-auto-launch".into(),
-        "--extra-model-paths-config".into(),
-        layout.model_paths.to_string_lossy().into_owned(),
     ];
+    if !macos {
+        args.push("--windows-standalone-build".into());
+    }
+    args.extend(["--disable-auto-launch".to_string(), "--extra-model-paths-config".into(), layout.model_paths.to_string_lossy().into_owned()]);
     if cpu {
         args.push("--cpu".into());
     }
@@ -312,10 +317,7 @@ pub fn remove_engines(engine_dir: &Path) -> Result<u64> {
         let Ok(kind) = entry.file_type() else { continue };
         if kind.is_dir() && (read_marker(&path).is_some() || name.ends_with(".unpacking") || name.ends_with(REMOVING)) {
             freed = freed.saturating_add(remove_folder(&path)?);
-        } else if kind.is_file()
-            && name.starts_with("ComfyUI_windows_portable")
-            && (name.ends_with(".7z") || name.ends_with(".7z.part") || name.ends_with(".7z.part.etag"))
-        {
+        } else if kind.is_file() && is_runtime_archive(&name) {
             let size = entry.metadata().map_or(0, |m| m.len());
             std::fs::remove_file(&path).map_err(|e| disk(&path, "remove", &e))?;
             freed = freed.saturating_add(size);
@@ -324,6 +326,15 @@ pub fn remove_engines(engine_dir: &Path) -> Result<u64> {
     // The folder itself, when nothing else was in it.
     let _ = std::fs::remove_dir(engine_dir);
     Ok(freed)
+}
+
+/// A runtime archive the setup downloads into the engine folder (or its unfinished part): the
+/// Windows build's 7z, or the macOS build's Python and ComfyUI source.
+fn is_runtime_archive(name: &str) -> bool {
+    let base = name.strip_suffix(".part.etag").or_else(|| name.strip_suffix(".part")).unwrap_or(name);
+    (base.starts_with("ComfyUI_windows_portable") && base.ends_with(".7z"))
+        || (base.starts_with("cpython-") && base.ends_with("-install_only.tar.gz"))
+        || (base.starts_with("ComfyUI-") && base.ends_with("-source.tar.gz"))
 }
 
 /// Remove the model files of `ids` from `models_dir`, keeping every file a model in `keep` still
@@ -374,7 +385,7 @@ mod tests {
     fn the_engine_starts_as_the_portable_build_does_without_a_browser() {
         let dir = tempfile::tempdir().unwrap();
         let layout = layout(dir.path());
-        let l = launch(manifest(), &layout, false);
+        let l = launch(manifest(), &layout, "nvidia", false);
         assert_eq!(l.python, layout.python.to_string_lossy());
         assert_eq!(l.folder, layout.engine_root.to_string_lossy());
         // The folder has a space in it: the arguments still split back into what was meant.
@@ -384,7 +395,7 @@ mod tests {
         assert_eq!(args[5], layout.model_paths.to_string_lossy());
         assert!(args[5].ends_with(MODEL_PATHS) && !l.args.contains("--port") && !l.args.contains("--cpu"));
         // Without a graphics card it can use, the engine runs on the processor.
-        let cpu = split_args(&launch(manifest(), &layout, true).args);
+        let cpu = split_args(&launch(manifest(), &layout, "nvidia", true).args);
         assert_eq!((cpu.len(), cpu.last().map(String::as_str)), (args.len() + 1, Some("--cpu")));
     }
 
@@ -420,7 +431,7 @@ mod tests {
         assert!(yaml.contains("yours2:") && yaml.contains("    unet: unet\n") && yaml.contains("    clip: clip\n"), "{yaml}");
         assert!(!theirs.exists() && !mine.join("vae").exists(), "nothing is made in the user's folders");
         // The app reads the file the way ComfyUI does: its own folder first, then the user's.
-        let launch = launch(manifest(), &layout, false);
+        let launch = launch(manifest(), &layout, "nvidia", false);
         let found = photocraft_aigen::launch::models_folders(&launch, &|p| std::fs::read_to_string(p).ok(), &|p| p.is_dir());
         let at = |p: &Path| found.iter().position(|f| same_folder(Path::new(f), p));
         assert!(at(&layout.models_dir) < at(&mine) && at(&mine).is_some(), "{found:?}");

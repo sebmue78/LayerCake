@@ -42,6 +42,10 @@ pub mod probe;
 pub mod runtime;
 pub mod state;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod packages;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod targz;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod unpack;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod vcrt;

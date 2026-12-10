@@ -16,6 +16,8 @@ pub enum Vendor {
     Nvidia,
     Amd,
     Intel,
+    /// Apple silicon: the Mac's own graphics, sharing the system's memory.
+    Apple,
     #[default]
     Other,
 }
@@ -27,6 +29,8 @@ impl Vendor {
             Vendor::Nvidia
         } else if n.contains("amd") || n.contains("radeon") {
             Vendor::Amd
+        } else if n.starts_with("apple m") {
+            Vendor::Apple
         } else if n.contains("intel") {
             Vendor::Intel
         } else {
@@ -54,6 +58,8 @@ pub struct Os {
     pub sixty_four_bit: bool,
     /// Windows, where the app can install the engine itself.
     pub windows: bool,
+    /// A Mac with Apple silicon, where the app can install the engine itself too.
+    pub apple_silicon: bool,
     /// Installed memory, when it can be told.
     pub memory_mb: Option<u64>,
     /// Memory and the paging file together, as they stand now (Windows' commit limit).
@@ -203,6 +209,7 @@ pub fn parse_system(json: &str) -> (Os, Vec<Gpu>, Vec<Drive>) {
     let paging_managed = v.get("cs").and_then(|cs| cs.get("AutomaticManagedPagefile")).and_then(serde_json::Value::as_bool);
     let os = Os {
         windows: !name.is_empty(),
+        apple_silicon: false,
         sixty_four_bit: text(&o, "OSArchitecture").contains("64"),
         version: text(&o, "Version"),
         name,
@@ -260,6 +267,7 @@ impl Probe {
     /// vendor present (NVIDIA, then AMD, then Intel).
     pub fn gpu(&self) -> Option<&Gpu> {
         let rank = |g: &Gpu| match g.vendor {
+            Vendor::Apple => 4,
             Vendor::Nvidia => 3,
             Vendor::Amd => 2,
             Vendor::Intel => 1,
@@ -277,6 +285,9 @@ impl Probe {
     /// The build of ComfyUI for this machine's card (a key of the manifest's assets), and
     /// whether that pairing has been tried: only NVIDIA has.
     pub fn variant(&self) -> (&'static str, bool) {
+        if self.os.apple_silicon {
+            return (crate::manifest::MACOS_VARIANT, false);
+        }
         let Some(gpu) = self.gpu() else { return ("nvidia", false) };
         match gpu.vendor {
             Vendor::Nvidia => {
@@ -289,6 +300,7 @@ impl Probe {
             }
             Vendor::Amd => ("amd", false),
             Vendor::Intel => ("intel", false),
+            Vendor::Apple => (crate::manifest::MACOS_VARIANT, false),
             Vendor::Other => ("nvidia", false),
         }
     }
@@ -300,7 +312,7 @@ impl Probe {
 
     /// Can the app install the engine itself here?
     pub fn can_install(&self) -> bool {
-        self.os.windows && self.os.sixty_four_bit
+        (self.os.windows && self.os.sixty_four_bit) || self.os.apple_silicon
     }
 
     /// The rows of the first screen.
@@ -312,9 +324,11 @@ impl Probe {
             row("os", Level::Ok, format!("{}, 64-bit", self.os.name), "", "supported".into())
         } else if self.os.windows {
             row("os", Level::Stop, self.os.name.clone(), "The engine needs 64-bit Windows.", "not supported".into())
+        } else if self.os.name == "macOS" {
+            row("os", Level::Stop, self.os.name.clone(), "Installing the engine for you needs a Mac with Apple silicon. Use my ComfyUI works here.", "use your own".into())
         } else {
             let name = if self.os.name.is_empty() { "This system".to_string() } else { self.os.name.clone() };
-            row("os", Level::Stop, name, "Installing the engine for you is Windows only for now. Use my ComfyUI works here.", "use your own".into())
+            row("os", Level::Stop, name, "Installing the engine for you is Windows and macOS only for now. Use my ComfyUI works here.", "use your own".into())
         });
         // The graphics card.
         out.push(match self.gpu() {
@@ -328,6 +342,13 @@ impl Probe {
                         Level::Info,
                         gpu.name.clone(),
                         "An older card or driver: the engine build for CUDA 12.6 will be installed. Updating the graphics driver is still a good idea.",
+                        memory,
+                    ),
+                    (Vendor::Apple, _, _) => row(
+                        "gpu",
+                        Level::Warn,
+                        gpu.name.clone(),
+                        "Not tested: the engine runs on the Mac's own graphics (Metal), and these models have only been run on NVIDIA cards. Large models need a Mac with 32 GB of memory or more, and are slower than on a graphics card. Cloud models work on any Mac.",
                         memory,
                     ),
                     (Vendor::Amd | Vendor::Intel, _, _) => row(
@@ -347,7 +368,15 @@ impl Probe {
         if let Some(mb) = self.os.memory_mb {
             let value = format!("{} GB", (mb as f64 / 1024.0).round() as u64);
             let fixed_small = self.os.paging_managed == Some(false) && self.os.virtual_mb.is_some_and(|v| v < SMALL_VIRTUAL_MB);
-            out.push(if mb < LITTLE_MEMORY_MB {
+            out.push(if self.os.apple_silicon && mb < LITTLE_MEMORY_MB {
+                row(
+                    "memory",
+                    Level::Warn,
+                    "Little memory".into(),
+                    "On a Mac the models share the system's memory with everything else. With under 16 GB, most local models will not load. Cloud models work on any Mac.",
+                    value,
+                )
+            } else if mb < LITTLE_MEMORY_MB {
                 row(
                     "memory",
                     Level::Warn,
@@ -481,8 +510,10 @@ mod native {
         if cfg!(windows) {
             return output("powershell", &["-NoProfile", "-NonInteractive", "-Command", SYSTEM_SCRIPT]).map(|t| parse_system(&t)).unwrap_or_default();
         }
+        if cfg!(target_os = "macos") {
+            return mac();
+        }
         let name = match std::env::consts::OS {
-            "macos" => "macOS",
             "linux" => "Linux",
             other => other,
         };
@@ -491,6 +522,37 @@ mod native {
             Vec::new(),
             Vec::new(),
         )
+    }
+
+    /// The Mac: its version, the chip (whose graphics share the system's memory) and the free
+    /// space where the app keeps its data.
+    fn mac() -> (Os, Vec<Gpu>, Vec<Drive>) {
+        let sysctl = |key: &str| output("sysctl", &["-n", key]).map(|t| t.trim().to_string());
+        let memory_mb = sysctl("hw.memsize").and_then(|t| t.parse::<u64>().ok()).map(|b| b >> 20).filter(|mb| *mb > 0);
+        // An Intel build running under Rosetta on Apple silicon still has the chip.
+        let apple_silicon = cfg!(target_arch = "aarch64") || sysctl("hw.optional.arm64").is_some_and(|t| t == "1");
+        let os = Os {
+            name: "macOS".into(),
+            version: output("sw_vers", &["-productVersion"]).map(|t| t.trim().chars().take(40).collect()).unwrap_or_default(),
+            sixty_four_bit: true,
+            windows: false,
+            apple_silicon,
+            memory_mb,
+            ..Os::default()
+        };
+        let chip = sysctl("machdep.cpu.brand_string").unwrap_or_default();
+        let gpus = if apple_silicon {
+            let name = if chip.is_empty() { "Apple silicon".to_string() } else { chip.chars().take(200).collect() };
+            vec![Gpu { name, vendor: super::Vendor::Apple, vram_mb: memory_mb, driver: String::new() }]
+        } else {
+            Vec::new()
+        };
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(|| "/".into());
+        let drives = match (fs4::available_space(&home), fs4::total_space(&home)) {
+            (Ok(free), Ok(total)) => vec![Drive { name: "Mac".into(), free, total }],
+            _ => Vec::new(),
+        };
+        (os, gpus, drives)
     }
 
     /// Look at this machine. `urls` are the addresses a ComfyUI is looked for at (the one in the
@@ -540,7 +602,9 @@ mod native {
         }
         stage(Stage::Servers);
         // One real file from each host: what will be downloaded is what is asked about.
-        let runtime = manifest.comfy.assets.values().next().map(|a| ("github.com", a.url.as_str(), a.size));
+        // This system's build where the manifest has one: on a Mac that is the macOS engine.
+        let build = manifest.asset(probe.variant().0).ok().or_else(|| manifest.comfy.assets.values().next());
+        let runtime = build.map(|a| ("github.com", a.url.as_str(), a.size));
         let model = manifest.files.values().find(|f| !f.gated).map(|f| ("huggingface.co", f.url.as_str(), f.size));
         for (name, url, size) in [runtime, model].into_iter().flatten() {
             if cancelled() {
