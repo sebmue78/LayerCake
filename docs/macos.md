@@ -49,9 +49,9 @@ processor instead of failing the job.
 `python3 -I scripts/pin-macos-engine.py --measure` (on a Mac) downloads both archives for the
 ComfyUI version in the manifest, checks the Python against its release's `SHA256SUMS`, installs
 the engine once to measure its size, and writes the `macos_arm64` build into the manifest. The
-`macOS` workflow runs it on a pull request whose manifest has no macOS build yet, and commits the
-result to the branch. When `comfy.version` changes, remove the `macos_arm64` entry and let the
-workflow pin it again.
+`macOS` workflow runs it on a pull request whose manifest has no macOS build yet, or one for
+another ComfyUI version than `comfy.version` (as after an upstream merge that moves ComfyUI on),
+and commits the result to the branch.
 
 ## Staying up to date
 
