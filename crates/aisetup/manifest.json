@@ -11,13 +11,13 @@
         "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261208/cpython-3.12.16%2B20261208-aarch64-apple-darwin-install_only.tar.gz",
         "size": 22448773,
         "sha256": "2489be68bae32f9537f3eea1942f975db9dde5d7b75da35e94adca97657e3c90",
-        "unpackedBytes": 2119536372,
+        "unpackedBytes": 2185577983,
         "python": "python/bin/python3",
         "script": "ComfyUI/main.py",
         "source": {
-          "url": "https://github.com/Comfy-Org/ComfyUI/archive/refs/tags/v0.46.0.tar.gz",
-          "size": 12979257,
-          "sha256": "1281a61ab7b5f32b4d771c4f89633573eadcd820f5e1e93e92c261f54ac3890a"
+          "url": "https://github.com/Comfy-Org/ComfyUI/archive/refs/tags/v0.48.0.tar.gz",
+          "size": 13145500,
+          "sha256": "f0d3e71f5b14e497b7eb999597ecbf5fa03200613437133b26b7c9528ed83cbc"
         }
       },
       "nvidia": {
