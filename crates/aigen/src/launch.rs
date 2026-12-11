@@ -801,6 +801,10 @@ mod native {
             }
             *self.exited() = None;
             cmd.stdout(output(&self.log)).stderr(output(&self.log));
+            // On a Mac, an operation PyTorch has no Metal version of runs on the processor instead
+            // of failing the job.
+            #[cfg(target_os = "macos")]
+            cmd.env("PYTORCH_ENABLE_MPS_FALLBACK", "1");
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;

@@ -282,6 +282,17 @@ impl Probe {
         self.gpu().filter(|g| g.vendor != Vendor::Other)
     }
 
+    /// The memory, in whole gigabytes, that models can count on: the card's own. A Mac's
+    /// graphics share the system's memory, and macOS keeps about a quarter of it from them
+    /// (Metal's working-set limit) for itself and the apps, so a 16 GB Mac has room for models
+    /// like a 12 GB card and starts on the light preset.
+    pub fn model_memory_gb(&self) -> Option<u64> {
+        let gpu = self.gpu()?;
+        let mb = gpu.vram_mb?;
+        let mb = if gpu.vendor == Vendor::Apple { mb / 4 * 3 } else { mb };
+        Some((mb as f64 / 1024.0).round() as u64)
+    }
+
     /// The build of ComfyUI for this machine's card (a key of the manifest's assets), and
     /// whether that pairing has been tried: only NVIDIA has.
     pub fn variant(&self) -> (&'static str, bool) {
@@ -779,6 +790,16 @@ mod tests {
         assert!(with("AMD Radeon RX 7900 XTX", "31.0").usable_gpu().is_some() && with("NVIDIA GeForce RTX 3060", "591.59").usable_gpu().is_some());
         // Installing stays possible (on the processor): the system is fine, only the card is missing.
         assert!(vm.can_install());
+    }
+
+    #[test]
+    fn a_mac_has_less_room_for_models_than_a_card_with_its_memory() {
+        let gpu = |vendor, name: &str| Probe { gpus: vec![Gpu { name: name.into(), vendor, vram_mb: Some(16_384), driver: String::new() }], ..probe() };
+        let (mac, card) = (gpu(Vendor::Apple, "Apple M2 Pro"), gpu(Vendor::Nvidia, "NVIDIA GeForce RTX 4080"));
+        assert!(mac.model_memory_gb() < card.model_memory_gb());
+        // A 16 GB Mac starts on the light preset, a 16 GB card does not.
+        let m = crate::Manifest::bundled().unwrap();
+        assert_ne!(m.suggested_preset(mac.model_memory_gb()), m.suggested_preset(card.model_memory_gb()));
     }
 
     #[test]

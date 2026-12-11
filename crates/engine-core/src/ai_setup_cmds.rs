@@ -505,7 +505,7 @@ mod native {
             },
             move |_, found: probe::Probe| {
                 let (variant, tried) = found.variant();
-                let vram_gb = found.gpu().and_then(|g| g.vram_mb).map(|mb| (mb as f64 / 1024.0).round() as u64);
+                let vram_gb = found.model_memory_gb();
                 // The system allows it, and this build's manifest has an engine for it.
                 let can_install = found.can_install() && builds.iter().any(|b| b == variant);
                 let mut checks = found.checks();
@@ -1227,7 +1227,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Check This PC for Local AI",
             menu: &[],
             shortcut: None,
-            params: r##"{} → {probe:{os:{name,version,sixtyFourBit,windows,appleSilicon},gpus:[{name,vendor,vramMb,driver}],drives:[{name,free,total}],comfy:{running:[url],installed:{python,folder,args}?,models:[folder] (where it reads model files, where it saves new ones first)},hosts:[{name,ok,note}]},checks:[{id:os|gpu|disk|comfy|net,level:ok|info|warn|stop,title,detail,value}],variant (the ComfyUI build for the graphics card, or macos_arm64 on a Mac with Apple silicon),variantTested,canInstall (the system allows it and this build has an engine for it),gpuUsable (a graphics card the engine can use; without one a new ComfyUI installs only with cpu:true),vramGb,defaults:{engineDir,modelsDir}}: what this machine has for running local models. Changes nothing"##,
+            params: r##"{} → {probe:{os:{name,version,sixtyFourBit,windows,appleSilicon},gpus:[{name,vendor,vramMb,driver}],drives:[{name,free,total}],comfy:{running:[url],installed:{python,folder,args}?,models:[folder] (where it reads model files, where it saves new ones first)},hosts:[{name,ok,note}]},checks:[{id:os|gpu|disk|comfy|net,level:ok|info|warn|stop,title,detail,value}],variant (the ComfyUI build for the graphics card, or macos_arm64 on a Mac with Apple silicon),variantTested,canInstall (the system allows it and this build has an engine for it),gpuUsable (a graphics card the engine can use; without one a new ComfyUI installs only with cpu:true),vramGb (memory models can count on: on a Mac about three quarters of its memory, which its graphics share),defaults:{engineDir,modelsDir}}: what this machine has for running local models. Changes nothing"##,
             enabled: can_install,
             run: imp::probe,
             journal: false,

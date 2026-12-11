@@ -9,7 +9,9 @@ downloads it the first time you set up local AI, as it does on Windows.
 
 `packaging/macos/package.sh --arch aarch64` builds `LayerCake.app` on a DMG
 (`dist/release/layercake-<version>-macos-aarch64.dmg`). Without `MACOS_SIGN_IDENTITY` it is signed
-ad hoc, so macOS will warn on first open: right-click the app and choose **Open**. The `macOS`
+ad hoc, so macOS refuses it on first open. Since macOS 15, right-click › Open no longer gets past
+that: try to open LayerCake once, then go to System Settings › Privacy & Security and choose
+**Open Anyway** (or run `xattr -dr com.apple.quarantine /Applications/LayerCake.app`). The `macOS`
 workflow builds the DMG on every pull request and push to `main` and keeps it as a build artifact.
 
 ## Local AI on a Mac
@@ -36,14 +38,20 @@ The models are the same files as on Windows. They have only been tested on NVIDI
 Mac they run on the GPU through Metal, more slowly, and the larger ones need 32 GB of memory or
 more. Cloud models work on any Mac.
 
+A Mac's graphics share its memory, and macOS keeps about a quarter of it for itself and the other
+apps, so the wizard counts three quarters of it as room for models: a 16 GB Mac starts on the
+light preset, like a 12 GB card. Every ComfyUI that LayerCake starts on a Mac runs with
+`PYTORCH_ENABLE_MPS_FALLBACK=1`, so an operation PyTorch has no Metal version of runs on the
+processor instead of failing the job.
+
 ## Pinning a new engine
 
 `python3 -I scripts/pin-macos-engine.py --measure` (on a Mac) downloads both archives for the
 ComfyUI version in the manifest, checks the Python against its release's `SHA256SUMS`, installs
 the engine once to measure its size, and writes the `macos_arm64` build into the manifest. The
-`macOS` workflow runs it on a pull request whose manifest has no macOS build yet, and commits the
-result to the branch. When `comfy.version` changes, remove the `macos_arm64` entry and let the
-workflow pin it again.
+`macOS` workflow runs it on a pull request whose manifest has no macOS build yet, or one for
+another ComfyUI version than `comfy.version` (as after an upstream merge that moves ComfyUI on),
+and commits the result to the branch.
 
 ## Staying up to date
 
