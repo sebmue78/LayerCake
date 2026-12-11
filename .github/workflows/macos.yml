@@ -17,10 +17,11 @@ concurrency:
 
 jobs:
   pin-engine:
-    # The manifest pins every download by size and sha256. When it has no macOS engine yet, this
-    # downloads python-build-standalone's Apple silicon Python and ComfyUI's source release for
-    # the pinned version, checks them, puts the engine together once as the app would (pip from
-    # PyPI, `import torch`) to measure it, and commits the pins to the pull request's branch.
+    # The manifest pins every download by size and sha256. When it has no macOS engine yet, or one
+    # for another ComfyUI version than `comfy.version`, this downloads python-build-standalone's
+    # Apple silicon Python and ComfyUI's source release for the pinned version, checks them, puts
+    # the engine together once as the app would (pip from PyPI, `import torch`) to measure it, and
+    # commits the pins to the pull request's branch.
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: macos-latest
     permissions:
@@ -29,11 +30,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.head_ref }}
-      - name: Pin the macOS engine if the manifest has none
+      - name: Pin the macOS engine if the manifest has none for this ComfyUI
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if python3 -I -c "import json,sys; sys.exit(0 if 'macos_arm64' in json.load(open('crates/aisetup/manifest.json'))['comfy']['assets'] else 1)"; then
+          # Pinned already when the macOS build's ComfyUI source is the version the manifest pins.
+          if python3 -I -c "import json,sys; c=json.load(open('crates/aisetup/manifest.json'))['comfy']; a=c['assets'].get('macos_arm64'); sys.exit(0 if a and a['source']['url'].endswith('/v'+c['version']+'.tar.gz') else 1)"; then
             echo "The macOS engine is pinned already."
             exit 0
           fi
